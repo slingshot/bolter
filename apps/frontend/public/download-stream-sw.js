@@ -66,6 +66,14 @@ function buildContentDisposition(filename) {
 
 self.addEventListener('message', (event) => {
     const data = event.data;
+    if (data && data.type === 'bolter-stream-hello') {
+        // Capability probe. The page only starts a navigation inside the click
+        // once the active worker answers this: an older worker would send that
+        // `g-` request to the network. Must match SW_PARKING_PROTOCOL in
+        // src/lib/stream-saver.ts.
+        event.ports?.[0]?.postMessage({ type: 'bolter-stream-hello', parking: 1 });
+        return;
+    }
     if (data && data.type === 'bolter-stream-release' && typeof data.id === 'string') {
         // The page abandoned a gesture-prepared stream (the download failed
         // before reaching its save target). Answer the parked request with an

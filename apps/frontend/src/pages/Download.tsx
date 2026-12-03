@@ -269,6 +269,9 @@ export function DownloadPage() {
             setState('loading');
             setMetadata(null);
             setPendingSave(null);
+            // A previous file's save may still be reporting completion; its
+            // spinner must not block this file's Download button.
+            setSavingHeldFile(false);
             setKeychain(null);
             setDownloadsLeft(null);
             setError(null);
@@ -430,7 +433,11 @@ export function DownloadPage() {
         try {
             await finishDelivered(id, isStale);
         } finally {
-            setSavingHeldFile(false);
+            // Only the attempt that still owns the page may clear the flag; a
+            // newer file already reset it and may be saving on its own.
+            if (!isStale()) {
+                setSavingHeldFile(false);
+            }
         }
     };
 
@@ -638,8 +645,10 @@ export function DownloadPage() {
             },
         });
         // Before the first await: on Safari this opens the streaming save while
-        // the click's user activation is still live. No-op elsewhere.
-        beginStreamSaveInGesture();
+        // the click's user activation is still live. Null elsewhere. Owned by
+        // this attempt alone, so an overlapping download for another file can
+        // neither claim nor release it.
+        const preparedStream = beginStreamSaveInGesture();
         setPendingSave(null);
         setState('downloading');
         setProgress(0);
@@ -655,6 +664,7 @@ export function DownloadPage() {
                 (phase) => {
                     setDownloadPhase(phase);
                 },
+                preparedStream,
             );
 
             if (result.confirmSaved) {
@@ -719,7 +729,7 @@ export function DownloadPage() {
         } finally {
             // A gesture-prepared save the download never reached (it failed
             // first, or fell back to another strategy) must not stay parked
-            releasePreparedStream();
+            releasePreparedStream(preparedStream);
         }
     };
 

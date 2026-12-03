@@ -29,6 +29,7 @@ import {
     createDownloadWriter,
     type DownloadWriter,
     type DownloadWriterOptions,
+    type PreparedStreamHandle,
     savedToDiskPlaceholder,
 } from './stream-saver';
 import {
@@ -3842,6 +3843,12 @@ export async function downloadFile(
     keychain: Keychain | null,
     onProgress?: (loaded: number, total: number) => void,
     onPhase?: (phase: DownloadPhase) => void,
+    /**
+     * The in-click save navigation this attempt started, if any
+     * (`beginStreamSaveInGesture`). The caller keeps ownership and must
+     * release it afterwards; the writer only claims it.
+     */
+    preparedStream?: PreparedStreamHandle | null,
 ): Promise<DownloadResult> {
     const dlStart = Date.now();
     const dlLog = (msg: string, data?: Record<string, unknown>) =>
@@ -4010,6 +4017,7 @@ export async function downloadFile(
             files,
             onProgress,
             onPhase,
+            preparedStream,
         );
     }
 
@@ -4080,6 +4088,7 @@ export async function downloadFile(
             filename: outputFilename,
             mimeType: outputMimeType,
             expectedSize: metadata.size > 0 ? metadata.size : total,
+            preparedStream,
         },
         outputStream,
     );
@@ -4214,6 +4223,7 @@ async function downloadFileLegacyMultiFile(
     files: FileInfo[],
     onProgress?: (loaded: number, total: number) => void,
     onPhase?: (phase: DownloadPhase) => void,
+    preparedStream?: PreparedStreamHandle | null,
 ): Promise<DownloadResult> {
     const dlLog = (msg: string, data?: Record<string, unknown>) =>
         console.log(`[Download] ${msg}`, data ? data : '');
@@ -4265,6 +4275,7 @@ async function downloadFileLegacyMultiFile(
             filename: zipFilename,
             mimeType: 'application/zip',
             expectedSize: estimatedSize,
+            preparedStream,
         },
         payloadStream,
     );
