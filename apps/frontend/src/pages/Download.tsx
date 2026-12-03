@@ -18,6 +18,7 @@ import {
     API_BASE_URL,
     checkLegacyFile,
     type DownloadPhase,
+    type DownloadResult,
     type DownloadStatusResult,
     downloadFile,
     fileExists,
@@ -26,10 +27,23 @@ import {
 } from '@/lib/api';
 import { trackDownload } from '@/lib/plausible';
 import { addBreadcrumb, captureError } from '@/lib/sentry';
+import {
+    beginStreamSaveInGesture,
+    releasePreparedStream,
+    warmStreamServiceWorker,
+} from '@/lib/stream-saver';
 import { captureUrlFragmentSecret } from '@/lib/url-secret';
 import { formatBytes, formatTimeLimit, triggerDownload } from '@/lib/utils';
 
-type DownloadState = 'loading' | 'ready' | 'downloading' | 'complete' | 'error' | 'not-found';
+type DownloadState =
+    | 'loading'
+    | 'ready'
+    | 'downloading'
+    // Buffered in memory and waiting for the user's "Save file" click
+    | 'save-ready'
+    | 'complete'
+    | 'error'
+    | 'not-found';
 
 /**
  * The key never survives a reload: it is stripped from the address bar on load
@@ -172,6 +186,11 @@ export function DownloadPage() {
     // True while a direct download has been handed to the browser and the page
     // is still working out whether it was actually delivered
     const [directChecking, setDirectChecking] = useState(false);
+    // A buffered download that finished long after its click. Safari drops an
+    // <a download> save outside a live user activation, so it is delivered
+    // from a second, fresh click instead (see DownloadResult.confirmSaved).
+    const [pendingSave, setPendingSave] = useState<DownloadResult | null>(null);
+    const [savingHeldFile, setSavingHeldFile] = useState(false);
     const loadedKeyRef = useRef<string | null>(null);
     const iframeRef = useRef<HTMLIFrameElement | null>(null);
     const directPendingRef = useRef(false);
@@ -249,6 +268,10 @@ export function DownloadPage() {
         if (keyChanged) {
             setState('loading');
             setMetadata(null);
+            setPendingSave(null);
+            // A previous file's save may still be reporting completion; its
+            // spinner must not block this file's Download button.
+            setSavingHeldFile(false);
             setKeychain(null);
             setDownloadsLeft(null);
             setError(null);
@@ -345,6 +368,78 @@ export function DownloadPage() {
 
         loadMetadata();
     }, [id, secretKey]);
+
+    // Files the browser must decrypt or zip itself are saved through the
+    // streaming service worker on browsers without File System Access. Register
+    // it now, so the download click can start the save navigation
+    // synchronously — inside the user activation Safari requires.
+    const needsBrowserSave =
+        !!metadata &&
+        (metadata.encrypted || (!metadata.zipped && !!metadata.files && metadata.files.length > 1));
+    useEffect(() => {
+        if (needsBrowserSave) {
+            warmStreamServiceWorker();
+        }
+    }, [needsBrowserSave]);
+
+    /** Shared tail once the file has actually reached the user's device. */
+    const finishDelivered = async (fileId: string, isStale: () => boolean) => {
+        trackDownload({ fileId });
+        if (isStale()) {
+            return;
+        }
+        // Check download count vs limit to determine if more downloads available;
+        // a transient status error must not claim the limit was reached
+        const status = await getDownloadStatus(fileId, keychain);
+        if (isStale()) {
+            return;
+        }
+        if (status.status === 'ok') {
+            setCanDownloadAgain(status.dl < status.dlimit);
+            setDownloadsLeft(status.dlimit - status.dl);
+        } else if (status.status === 'gone') {
+            setCanDownloadAgain(false);
+        }
+        // This path read the bytes itself — delivery is not a guess
+        setDeliveryConfirmed(true);
+        setState('complete');
+    };
+
+    const handleSaveHeldFile = async () => {
+        const pending = pendingSave;
+        if (!id || !pending || savingHeldFile) {
+            return;
+        }
+        // Synchronously, first thing in the click: this is the whole reason the
+        // save waited for a second click.
+        triggerDownload(pending.blob, pending.filename);
+        setPendingSave(null);
+        setSavingHeldFile(true);
+
+        const requestKey = loadedKeyRef.current;
+        const isStale = () => loadedKeyRef.current !== requestKey;
+        try {
+            // Only now does the download count against the link's limit.
+            await pending.confirmSaved?.();
+        } catch (e) {
+            // The file is already saved; failing to report it only leaves the
+            // credit unspent, which must not be shown as a failed download.
+            captureError(e, {
+                operation: 'download.confirm-saved',
+                level: 'warning',
+                extra: { fileId: id },
+            });
+        }
+        try {
+            await finishDelivered(id, isStale);
+        } finally {
+            // Only the attempt that still owns the page may clear the flag; a
+            // newer file already reset it and may be saving on its own.
+            if (!isStale()) {
+                setSavingHeldFile(false);
+            }
+        }
+    };
 
     const handleDownload = async () => {
         if (!id) {
@@ -549,6 +644,12 @@ export function DownloadPage() {
                 size: metadata?.size,
             },
         });
+        // Before the first await: on Safari this opens the streaming save while
+        // the click's user activation is still live. Null elsewhere. Owned by
+        // this attempt alone, so an overlapping download for another file can
+        // neither claim nor release it.
+        const preparedStream = beginStreamSaveInGesture();
+        setPendingSave(null);
         setState('downloading');
         setProgress(0);
         setDownloadPhase('downloading');
@@ -563,31 +664,23 @@ export function DownloadPage() {
                 (phase) => {
                     setDownloadPhase(phase);
                 },
+                preparedStream,
             );
 
-            // Trigger browser download — the file is delivered even if the
-            // user has navigated to a different download page meanwhile
-            triggerDownload(result.blob, result.filename);
-            trackDownload({ fileId: id });
-            if (isStale()) {
+            if (result.confirmSaved) {
+                // Buffered in memory: wait for a fresh click to save it. If the
+                // user has moved on to another file, drop it — unsaved, it was
+                // never reported, so no download credit was spent.
+                if (!isStale()) {
+                    setPendingSave(result);
+                    setState('save-ready');
+                }
                 return;
             }
 
-            // Check download count vs limit to determine if more downloads available;
-            // a transient status error must not claim the limit was reached
-            const status = await getDownloadStatus(id, keychain);
-            if (isStale()) {
-                return;
-            }
-            if (status.status === 'ok') {
-                setCanDownloadAgain(status.dl < status.dlimit);
-                setDownloadsLeft(status.dlimit - status.dl);
-            } else if (status.status === 'gone') {
-                setCanDownloadAgain(false);
-            }
-            // This path read the bytes itself — delivery is not a guess
-            setDeliveryConfirmed(true);
-            setState('complete');
+            // Streamed: the bytes are already on disk and the download is
+            // reported, even if the user navigated to another download page
+            await finishDelivered(id, isStale);
         } catch (e: unknown) {
             const message = e instanceof Error ? e.message : String(e);
             console.error('Download failed:', e);
@@ -633,6 +726,10 @@ export function DownloadPage() {
                 setError(message);
                 setState('error');
             }
+        } finally {
+            // A gesture-prepared save the download never reached (it failed
+            // first, or fell back to another strategy) must not stay parked
+            releasePreparedStream(preparedStream);
         }
     };
 
@@ -894,6 +991,27 @@ export function DownloadPage() {
                                           : hasProgress
                                             ? `Downloading... ${clampedProgress}%`
                                             : 'Downloading...'}
+                                </p>
+                            </div>
+                        ) : state === 'save-ready' || savingHeldFile ? (
+                            <div className="w-full space-y-3">
+                                <Button
+                                    className="w-full"
+                                    onClick={handleSaveHeldFile}
+                                    disabled={savingHeldFile}
+                                >
+                                    {savingHeldFile ? (
+                                        <>
+                                            <Loader2 className="h-4 w-4 animate-spin" />
+                                            Saving...
+                                        </>
+                                    ) : (
+                                        'Save file'
+                                    )}
+                                </Button>
+                                <p className="text-center text-paragraph-xs text-content-secondary">
+                                    {metadata?.encrypted ? 'File decrypted.' : 'File ready.'} Save
+                                    it to your device to finish.
                                 </p>
                             </div>
                         ) : (

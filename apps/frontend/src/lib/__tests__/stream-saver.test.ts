@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
     BLOB_FALLBACK_MAX_BYTES,
     BLOB_FALLBACK_WARN_BYTES,
+    beginStreamSaveInGesture,
     clearPreparedSaveTarget,
     createBlobWriter,
     createDownloadWriter,
@@ -10,11 +11,16 @@ import {
     type DownloadWriter,
     type DownloadWriterOptions,
     evaluateBlobFallback,
+    GESTURE_STREAM_PREFIX,
+    PREPARED_STREAM_TTL,
     prepareDiskSaveTarget,
+    probeParkingSupport,
+    releasePreparedStream,
     resetServiceWorkerState,
     SaveCancelledError,
     type SaveEnvironment,
     SaveTooLargeError,
+    SW_PARKING_PROTOCOL,
     savedToDiskPlaceholder,
     selectSaveStrategy,
 } from '@/lib/stream-saver';
@@ -344,16 +350,24 @@ describe('createFileSystemAccessWriter', () => {
 });
 
 describe('createBlobWriter', () => {
-    it('saves nothing until close, then triggers exactly one download', async () => {
+    it('holds the finished file for a user-initiated save instead of clicking itself', async () => {
+        // close() runs long after the download click. Safari silently drops an
+        // <a download> click outside a live user activation, so the writer
+        // must never save on its own — the page saves from a fresh click.
         const saves = captureAnchorSaves();
         try {
             const writer = createBlobWriter({ filename: 'notes.txt', mimeType: 'text/plain' });
             await writer.write(new Uint8Array([1, 2]));
-            expect(saves.createObjectURL).not.toHaveBeenCalled();
-
             await writer.close();
-            expect(saves.createObjectURL).toHaveBeenCalledTimes(1);
-            expect(saves.clicks).toEqual([{ href: 'blob:mock', download: 'notes.txt' }]);
+
+            expect(saves.createObjectURL).not.toHaveBeenCalled();
+            expect(saves.clicks).toEqual([]);
+
+            const held = writer.takeHeldFile?.();
+            expect(held?.size).toBe(2);
+            expect(held?.type).toBe('text/plain');
+            // Handed over exactly once
+            expect(writer.takeHeldFile?.()).toBeNull();
         } finally {
             saves.restore();
         }
@@ -366,6 +380,7 @@ describe('createBlobWriter', () => {
             await writer.write(new Uint8Array([1, 2]));
             await writer.abort();
             expect(saves.clicks).toEqual([]);
+            expect(writer.takeHeldFile?.()).toBeNull();
         } finally {
             saves.restore();
         }
@@ -397,12 +412,17 @@ describe('createServiceWorkerWriter', () => {
      */
     function fakeWorker({ ackClose = true }: { ackClose?: boolean } = {}) {
         const received: Uint8Array[] = [];
+        const messages: { type?: string; id?: string }[] = [];
         let ended = false;
         let aborted = false;
 
         const worker = {
-            postMessage(_message: unknown, transfer: Transferable[]) {
-                const port = transfer[0] as MessagePort;
+            postMessage(message: unknown, transfer: Transferable[]) {
+                messages.push(message as { type?: string; id?: string });
+                const port = transfer[0] as MessagePort | undefined;
+                if (!port) {
+                    return;
+                }
                 port.onmessage = (event: MessageEvent) => {
                     const msg = event.data;
                     if (msg.type === 'chunk') {
@@ -431,6 +451,7 @@ describe('createServiceWorkerWriter', () => {
 
         return {
             worker,
+            messages,
             get received() {
                 return received;
             },
@@ -508,6 +529,228 @@ describe('createServiceWorkerWriter', () => {
         await new Promise((r) => setTimeout(r, 0));
         expect(sw.aborted).toBe(true);
         expect(sw.ended).toBe(false);
+    });
+});
+
+describe('beginStreamSaveInGesture', () => {
+    beforeEach(() => {
+        resetServiceWorkerState();
+    });
+
+    function recordingWorker() {
+        const messages: { type?: string; id?: string }[] = [];
+        const worker = {
+            postMessage(message: unknown, transfer: Transferable[]) {
+                messages.push(message as { type?: string; id?: string });
+                const port = transfer[0] as MessagePort | undefined;
+                if (!port) {
+                    return;
+                }
+                port.onmessage = (event: MessageEvent) => {
+                    if (event.data?.type === 'chunk') {
+                        port.postMessage({ type: 'pull' });
+                    } else if (event.data?.type === 'end') {
+                        port.postMessage({ type: 'closed' });
+                    }
+                };
+                port.start();
+                port.postMessage({ type: 'pull' });
+                port.postMessage({ type: 'ready' });
+            },
+        };
+        return { worker, messages };
+    }
+
+    const swEnv = env({ hasServiceWorker: true });
+
+    it('opens the save navigation synchronously, inside the click', () => {
+        const { worker } = recordingWorker();
+        const opened: string[] = [];
+
+        const prepared = beginStreamSaveInGesture({
+            env: swEnv,
+            worker,
+            openFrame: (url) => {
+                opened.push(url);
+                return () => undefined;
+            },
+        });
+
+        // No await happened: this is what keeps Safari's user activation live
+        expect(prepared?.state).toBe('parked');
+        expect(opened).toHaveLength(1);
+        expect(opened[0]).toContain(`/_stream/${GESTURE_STREAM_PREFIX}`);
+        releasePreparedStream(prepared);
+    });
+
+    it('does nothing where the service worker is not the save strategy', () => {
+        const { worker } = recordingWorker();
+        const openFrame = vi.fn(() => () => undefined);
+        expect(
+            beginStreamSaveInGesture({
+                env: env({ hasServiceWorker: true, hasFileSystemAccess: true }),
+                worker,
+                openFrame,
+            }),
+        ).toBeNull();
+        expect(beginStreamSaveInGesture({ env: env(), worker, openFrame })).toBeNull();
+        expect(openFrame).not.toHaveBeenCalled();
+    });
+
+    it('does nothing until a parking-capable worker is confirmed, leaving the late path intact', () => {
+        // With no worker override this reads the probed worker, which is unset
+        // after resetServiceWorkerState — exactly a returning visitor whose
+        // active worker has not (yet) answered the capability probe.
+        const openFrame = vi.fn(() => () => undefined);
+        expect(beginStreamSaveInGesture({ env: swEnv, openFrame })).toBeNull();
+        expect(beginStreamSaveInGesture({ env: swEnv, worker: null, openFrame })).toBeNull();
+        expect(openFrame).not.toHaveBeenCalled();
+    });
+
+    it('feeds the parked navigation instead of opening a second, late one', async () => {
+        const { worker, messages } = recordingWorker();
+        const gestureUrls: string[] = [];
+        let gestureFrameClosed = false;
+        const prepared = beginStreamSaveInGesture({
+            env: swEnv,
+            worker,
+            openFrame: (url) => {
+                gestureUrls.push(url);
+                return () => {
+                    gestureFrameClosed = true;
+                };
+            },
+        });
+
+        const lateFrame = vi.fn(() => () => undefined);
+        const writer = await createServiceWorkerWriter(
+            { filename: 'secret.pdf', preparedStream: prepared },
+            { openFrame: lateFrame },
+        );
+
+        expect(lateFrame).not.toHaveBeenCalled();
+        const init = messages.find((m) => m.type === 'bolter-stream-init');
+        expect(gestureUrls[0].endsWith(`/_stream/${init?.id}`)).toBe(true);
+        expect(prepared?.state).toBe('claimed');
+
+        await writer.write(new Uint8Array([1, 2, 3]));
+        await writer.close();
+        expect(gestureFrameClosed).toBe(true);
+
+        // Claimed by the writer — releasing afterwards must not cancel it
+        releasePreparedStream(prepared);
+        expect(messages.some((m) => m.type === 'bolter-stream-release')).toBe(false);
+    });
+
+    it('releases an unclaimed navigation so the worker answers it with nothing', () => {
+        const { worker, messages } = recordingWorker();
+        const opened: string[] = [];
+        let closed = false;
+        const prepared = beginStreamSaveInGesture({
+            env: swEnv,
+            worker,
+            openFrame: (url) => {
+                opened.push(url);
+                return () => {
+                    closed = true;
+                };
+            },
+        });
+
+        releasePreparedStream(prepared);
+
+        const release = messages.find((m) => m.type === 'bolter-stream-release');
+        expect(release).toBeDefined();
+        expect(opened[0].endsWith(`/_stream/${release?.id}`)).toBe(true);
+        expect(closed).toBe(true);
+        expect(prepared?.state).toBe('released');
+    });
+
+    it('keeps overlapping attempts from claiming or releasing each other', async () => {
+        // Download A is still running when the user starts download B for
+        // another file. A's cleanup must not 204 B's parked navigation, and A's
+        // writer must not feed it.
+        const { worker, messages } = recordingWorker();
+        const frames: string[] = [];
+        const openFrame = (url: string) => {
+            frames.push(url);
+            return () => undefined;
+        };
+        const preparedA = beginStreamSaveInGesture({ env: swEnv, worker, openFrame });
+        const preparedB = beginStreamSaveInGesture({ env: swEnv, worker, openFrame });
+
+        // A fails before its writer: its cleanup releases A only
+        releasePreparedStream(preparedA);
+        expect(preparedB?.state).toBe('parked');
+        const releases = messages.filter((m) => m.type === 'bolter-stream-release');
+        expect(releases.map((m) => m.id)).toEqual([preparedA?.id]);
+
+        // B's writer feeds B's navigation, not A's
+        const lateFrame = vi.fn(() => () => undefined);
+        await createServiceWorkerWriter(
+            { filename: 'b.pdf', preparedStream: preparedB },
+            { openFrame: lateFrame },
+        );
+        const init = messages.find((m) => m.type === 'bolter-stream-init');
+        expect(init?.id).toBe(preparedB?.id);
+        expect(lateFrame).not.toHaveBeenCalled();
+        expect(frames).toHaveLength(2);
+    });
+
+    it('does not reuse a navigation the worker has already given up on', async () => {
+        const { worker, messages } = recordingWorker();
+        const start = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+        const lateFrame = vi.fn(() => () => undefined);
+        try {
+            const prepared = beginStreamSaveInGesture({
+                env: swEnv,
+                worker,
+                openFrame: () => () => undefined,
+            });
+            // Past the worker's GESTURE_WAIT_MS it has already answered 204
+            clock.mockReturnValue(start + PREPARED_STREAM_TTL + 1);
+            await createServiceWorkerWriter(
+                { filename: 'secret.pdf', preparedStream: prepared },
+                { worker, openFrame: lateFrame },
+            );
+        } finally {
+            clock.mockRestore();
+        }
+
+        expect(messages.some((m) => m.type === 'bolter-stream-release')).toBe(true);
+        expect(lateFrame).toHaveBeenCalledTimes(1);
+        const init = messages.find((m) => m.type === 'bolter-stream-init');
+        expect(init?.id?.startsWith(GESTURE_STREAM_PREFIX)).toBe(false);
+    });
+});
+
+describe('probeParkingSupport', () => {
+    it('accepts a worker that answers the capability probe', async () => {
+        const worker = {
+            postMessage(message: unknown, transfer: Transferable[]) {
+                if ((message as { type?: string }).type === 'bolter-stream-hello') {
+                    (transfer[0] as MessagePort).postMessage({
+                        type: 'bolter-stream-hello',
+                        parking: SW_PARKING_PROTOCOL,
+                    });
+                }
+            },
+        };
+        await expect(probeParkingSupport(worker)).resolves.toBe(true);
+    });
+
+    it('rejects an older worker that ignores the probe', async () => {
+        // The pre-parking worker returns early on any message but init; a click
+        // must never start an early navigation it would send to the network.
+        vi.useFakeTimers();
+        try {
+            const probe = probeParkingSupport({ postMessage: () => undefined });
+            await vi.advanceTimersByTimeAsync(3_000);
+            await expect(probe).resolves.toBe(false);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
 

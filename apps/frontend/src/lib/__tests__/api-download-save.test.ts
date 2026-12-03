@@ -22,6 +22,8 @@ let writeShouldFail = false;
 let closeShouldFail = false;
 let openShouldFail: Error | null = null;
 let lastWriterOptions: DownloadWriterOptions | null = null;
+/** Set to make the mocked writer behave like the in-memory (blob) fallback. */
+let heldFile: Blob | null = null;
 
 const createDownloadWriter = vi.fn((options: DownloadWriterOptions): Promise<DownloadWriter> => {
     lastWriterOptions = options;
@@ -50,6 +52,11 @@ const createDownloadWriter = vi.fn((options: DownloadWriterOptions): Promise<Dow
         abort() {
             events.push('writer:abort');
             return Promise.resolve();
+        },
+        takeHeldFile() {
+            const file = heldFile;
+            heldFile = null;
+            return file;
         },
     });
 });
@@ -176,6 +183,7 @@ describe('downloadFile save pipeline', () => {
         closeShouldFail = false;
         openShouldFail = null;
         lastWriterOptions = null;
+        heldFile = null;
         createDownloadWriter.mockClear();
     });
 
@@ -212,6 +220,34 @@ describe('downloadFile save pipeline', () => {
         // Pre-fix the POST happened first, so an OOM while materializing the
         // Blob burned a download credit and delivered nothing.
         expect(closeIndex).toBeLessThan(reportIndex);
+    });
+
+    it('defers the download credit for a buffered file until the user saves it', async () => {
+        // Safari drops an <a download> save made outside a live user
+        // activation, and a buffered download always ends long after its click.
+        // The page therefore saves the held file from a second click — and the
+        // credit must not be spent before that click actually happens.
+        installFetch();
+        const buffered = new Blob([new Uint8Array(PAYLOAD_SIZE)]);
+        heldFile = buffered;
+
+        const result = await downloadFile('abc123', null);
+
+        expect(result.blob).toBe(buffered);
+        expect(isSavedToDisk(result.blob)).toBe(false);
+        expect(result.confirmSaved).toBeTypeOf('function');
+        expect(events).toContain('writer:close');
+        expect(events).not.toContain('report:complete');
+
+        await result.confirmSaved?.();
+        expect(events).toContain('report:complete');
+    });
+
+    it('reports a streamed save immediately and asks the page for nothing', async () => {
+        installFetch();
+        const result = await downloadFile('abc123', null);
+        expect(result.confirmSaved).toBeUndefined();
+        expect(events).toContain('report:complete');
     });
 
     it('does not burn a download credit when committing the save fails', async () => {
@@ -314,6 +350,7 @@ describe('downloadFile legacy multi-file save pipeline', () => {
         closeShouldFail = false;
         openShouldFail = null;
         lastWriterOptions = null;
+        heldFile = null;
         createDownloadWriter.mockClear();
     });
 

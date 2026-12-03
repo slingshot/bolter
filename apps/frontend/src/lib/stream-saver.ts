@@ -27,7 +27,7 @@
  * browser.
  */
 
-import { markSavedToDisk, triggerDownload } from './utils';
+import { markSavedToDisk } from './utils';
 
 export type SaveStrategy = 'file-system-access' | 'service-worker' | 'blob';
 
@@ -39,6 +39,17 @@ export interface DownloadWriter {
     close(): Promise<void>;
     /** Discard the partially written file. Never throws. */
     abort(reason?: unknown): Promise<void>;
+    /**
+     * In-memory strategy only: after `close()`, the finished file, still
+     * waiting to be handed to the browser.
+     *
+     * Saving a Blob means an `<a download>` click, and Safari silently drops
+     * one that is not inside a live user activation (~5s from the click). A
+     * buffered download always finishes long after the click that started it,
+     * so the page must deliver the Blob from a fresh click of its own — and
+     * only then report the download complete.
+     */
+    takeHeldFile?(): Blob | null;
 }
 
 export interface SaveEnvironment {
@@ -55,6 +66,11 @@ export interface DownloadWriterOptions {
     mimeType?: string;
     /** Expected output size in bytes; 0/undefined when unknown. */
     expectedSize?: number;
+    /**
+     * This download's in-click navigation, if one was started. Only the
+     * service-worker writer consumes it.
+     */
+    preparedStream?: PreparedStreamHandle | null;
 }
 
 /** Injection seams so the selection logic is testable without a browser. */
@@ -93,6 +109,21 @@ const SW_KEEPALIVE_INTERVAL = 10_000;
 const SW_BATCH_BYTES = 1024 * 1024;
 const BLOB_CONSOLIDATION_SIZE = 64 * 1024 * 1024;
 
+/**
+ * Prefix for stream ids minted inside a click handler. The worker parks a
+ * request for such an id until its stream arrives instead of falling through to
+ * the network. `-` never appears in an ordinary id. Must match GESTURE_PREFIX
+ * in public/download-stream-sw.js.
+ */
+export const GESTURE_STREAM_PREFIX = 'g-';
+
+/**
+ * How long a gesture-prepared stream stays usable. Must match GESTURE_WAIT_MS
+ * in public/download-stream-sw.js — past it the worker has already answered
+ * the parked request with an empty 204.
+ */
+export const PREPARED_STREAM_TTL = 60_000;
+
 /** Thrown when the user dismisses the save-file picker. */
 export class SaveCancelledError extends Error {
     constructor(message = 'Save cancelled') {
@@ -122,6 +153,7 @@ let serviceWorkerBroken = false;
 export function resetServiceWorkerState(): void {
     serviceWorkerBroken = false;
     swRegistration = null;
+    parkingWorker = null;
 }
 
 export function detectSaveEnvironment(): SaveEnvironment {
@@ -311,6 +343,55 @@ export async function createFileSystemAccessWriter(
 
 let swRegistration: Promise<ServiceWorker> | null = null;
 
+/**
+ * The activated worker, readable synchronously — but only once it has proved it
+ * parks gesture requests (see `probeParkingSupport`). A click handler cannot
+ * await registration without spending the user activation it exists to
+ * preserve.
+ */
+let parkingWorker: StreamWorkerLike | null = null;
+
+/** Protocol revision whose fetch handler parks `g-` ids. Must match the worker. */
+export const SW_PARKING_PROTOCOL = 1;
+const SW_PROBE_TIMEOUT = 3_000;
+
+/**
+ * Ask the active worker whether it parks gesture requests.
+ *
+ * A returning visitor's active worker can be the previous script — its update
+ * still installing, or failed. That worker sends an unknown `g-` id straight to
+ * the network, yet still acknowledges the stream's init and close, so a small
+ * download would "succeed", burn a credit and deliver nothing. Only a worker
+ * that answers this probe gets the early navigation; an old one ignores the
+ * message, the probe times out, and the late-frame path is used as before.
+ */
+export function probeParkingSupport(worker: StreamWorkerLike): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+        const channel = new MessageChannel();
+        const done = (supported: boolean) => {
+            clearTimeout(timer);
+            channel.port1.onmessage = null;
+            channel.port1.close();
+            resolve(supported);
+        };
+        const timer = setTimeout(() => done(false), SW_PROBE_TIMEOUT);
+        channel.port1.onmessage = (event: MessageEvent) => {
+            const msg = event.data;
+            done(
+                msg?.type === 'bolter-stream-hello' &&
+                    typeof msg.parking === 'number' &&
+                    msg.parking >= SW_PARKING_PROTOCOL,
+            );
+        };
+        channel.port1.start();
+        try {
+            worker.postMessage({ type: 'bolter-stream-hello' }, [channel.port2]);
+        } catch {
+            done(false);
+        }
+    });
+}
+
 function streamScopeUrl(): string {
     const base = String(import.meta.env?.BASE_URL ?? '/') || '/';
     return `${base.endsWith('/') ? base : `${base}/`}${STREAM_PATH_SEGMENT}`;
@@ -367,14 +448,130 @@ export function ensureStreamServiceWorker(): Promise<ServiceWorker> {
             const registration = await navigator.serviceWorker.register(swScriptUrl(), {
                 scope: streamScopeUrl(),
             });
-            return waitForActivation(registration);
+            const worker = await waitForActivation(registration);
+            // Not awaited: the late-frame path never needs it, and a download
+            // already waiting on this registration should not wait on a probe.
+            void probeParkingSupport(worker).then((supported) => {
+                if (supported && swRegistration === registered) {
+                    parkingWorker = worker;
+                }
+            });
+            return worker;
         })().catch((e) => {
             serviceWorkerBroken = true;
             swRegistration = null;
+            parkingWorker = null;
             throw e;
         });
+        const registered = swRegistration;
     }
     return swRegistration;
+}
+
+/**
+ * Register the stream worker ahead of the download click, but only where it
+ * would be the chosen save strategy. Fire-and-forget: a failure just marks the
+ * worker broken, exactly as a failure at download time would.
+ */
+export function warmStreamServiceWorker(env: SaveEnvironment = detectSaveEnvironment()): void {
+    if (selectSaveStrategy(env) !== 'service-worker') {
+        return;
+    }
+    ensureStreamServiceWorker().catch(() => {
+        // Recorded in serviceWorkerBroken; the download will fall back.
+    });
+}
+
+/**
+ * A download navigation started inside one click, waiting for its stream.
+ *
+ * Owned by that download attempt and passed explicitly to its writer — never
+ * held in module state — so an overlapping attempt (the user moved on to
+ * another file while the first was still running) can neither claim nor
+ * release a navigation that belongs to someone else.
+ */
+export interface PreparedStreamHandle {
+    readonly id: string;
+    readonly worker: StreamWorkerLike;
+    readonly closeFrame: () => void;
+    readonly at: number;
+    state: 'parked' | 'claimed' | 'released';
+}
+
+export interface GestureStreamDeps {
+    env?: SaveEnvironment;
+    worker?: StreamWorkerLike | null;
+    openFrame?: (url: string) => () => void;
+}
+
+/**
+ * Start the service-worker download navigation SYNCHRONOUSLY, from inside the
+ * download click.
+ *
+ * Safari only turns a script-initiated navigation into a download while the
+ * click's transient activation is live, and it drops the download silently
+ * once it has lapsed. Opening the frame after the metadata, signed-URL and
+ * handshake round trips loses that race on any slow link — the worker then
+ * never sees the request, no credit ever arrives, and the save dies on the
+ * close timeout. Opening it here, before the first await, wins it
+ * unconditionally; the worker parks the request until the writer posts the
+ * stream (see `createServiceWorkerWriter`).
+ *
+ * Returns null — and changes nothing — when no parking-capable worker is
+ * active yet or the worker is not the strategy this browser would use; the
+ * writer then opens its frame late, as before. The caller owns the handle: pass
+ * it to `downloadFile` and release it in a `finally`.
+ */
+export function beginStreamSaveInGesture(
+    deps: GestureStreamDeps = {},
+): PreparedStreamHandle | null {
+    const env = deps.env ?? detectSaveEnvironment();
+    if (selectSaveStrategy(env) !== 'service-worker') {
+        return null;
+    }
+    const worker = deps.worker === undefined ? parkingWorker : deps.worker;
+    if (!worker) {
+        return null;
+    }
+    const id = `${GESTURE_STREAM_PREFIX}${randomStreamId()}`;
+    const closeFrame = (deps.openFrame ?? openHiddenFrame)(`${streamScopeUrl()}${id}`);
+    return { id, worker, closeFrame, at: Date.now(), state: 'parked' };
+}
+
+/**
+ * Abandon a gesture-prepared stream its download never claimed (it failed
+ * before reaching its save target, or fell back to another strategy). The
+ * worker answers the parked request with an empty 204, so nothing is saved. A
+ * no-op once its writer has claimed it, and for null.
+ */
+export function releasePreparedStream(prepared: PreparedStreamHandle | null | undefined): void {
+    if (prepared?.state === 'parked') {
+        discardPreparedStream(prepared);
+    }
+}
+
+function discardPreparedStream(prepared: PreparedStreamHandle): void {
+    prepared.state = 'released';
+    try {
+        prepared.worker.postMessage({ type: 'bolter-stream-release', id: prepared.id }, []);
+    } catch {
+        // Worker gone — its parked request died with it.
+    }
+    prepared.closeFrame();
+}
+
+function claimPreparedStream(
+    prepared: PreparedStreamHandle | null | undefined,
+): PreparedStreamHandle | null {
+    if (!prepared || prepared.state !== 'parked') {
+        return null;
+    }
+    if (Date.now() - prepared.at > PREPARED_STREAM_TTL) {
+        discardPreparedStream(prepared);
+        return null;
+    }
+    prepared.state = 'claimed';
+    return prepared;
 }
 
 function randomStreamId(): string {
@@ -416,9 +613,19 @@ export async function createServiceWorkerWriter(
     options: DownloadWriterOptions,
     deps: ServiceWorkerWriterDeps = {},
 ): Promise<DownloadWriter> {
-    const worker: StreamWorkerLike = deps.worker ?? (await ensureStreamServiceWorker());
+    let prepared = claimPreparedStream(options.preparedStream);
+    const worker: StreamWorkerLike =
+        deps.worker ?? prepared?.worker ?? (await ensureStreamServiceWorker());
+    if (prepared && prepared.worker !== worker) {
+        // Navigation parked on a different worker instance — it can never be
+        // fed from this one.
+        discardPreparedStream(prepared);
+        prepared = null;
+    }
     const openFrame = deps.openFrame ?? openHiddenFrame;
-    const id = randomStreamId();
+    // Reusing the gesture's id is the whole point: its navigation is already
+    // parked in the worker, inside the user activation Safari requires.
+    const id = prepared?.id ?? randomStreamId();
     const channel = new MessageChannel();
     const port = channel.port1;
 
@@ -458,7 +665,8 @@ export async function createServiceWorkerWriter(
     port.start();
 
     // Handshake before navigating the iframe: the worker must already hold the
-    // stream, otherwise the fetch falls through to the network and 404s.
+    // stream, otherwise the fetch falls through to the network and 404s. (A
+    // gesture-prepared navigation is already parked and is released by this.)
     await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(
             () => reject(new Error('Service worker did not acknowledge the download stream')),
@@ -483,11 +691,17 @@ export async function createServiceWorkerWriter(
             },
             [channel.port2],
         );
+    }).catch((e: unknown) => {
+        if (prepared) {
+            discardPreparedStream(prepared);
+        }
+        port.onmessage = null;
+        throw e;
     });
 
     // Navigating a hidden iframe into the worker's scope makes the browser's
     // download manager the consumer of the piped stream.
-    const closeFrame = openFrame(`${streamScopeUrl()}${id}`);
+    const closeFrame = prepared ? prepared.closeFrame : openFrame(`${streamScopeUrl()}${id}`);
 
     const keepalive = setInterval(() => port.postMessage({ type: 'ping' }), SW_KEEPALIVE_INTERVAL);
 
@@ -607,6 +821,7 @@ export async function createServiceWorkerWriter(
 
 export function createBlobWriter(options: DownloadWriterOptions): DownloadWriter {
     const blobs: Blob[] = [];
+    let held: Blob | null = null;
     let pending: Uint8Array[] = [];
     let pendingSize = 0;
     let total = 0;
@@ -645,14 +860,21 @@ export function createBlobWriter(options: DownloadWriterOptions): DownloadWriter
                 ? new Blob(blobs, { type: options.mimeType })
                 : new Blob(blobs);
             blobs.length = 0;
-            triggerDownload(blob, options.filename);
+            // Held, not saved: see DownloadWriter.takeHeldFile.
+            held = blob;
             return Promise.resolve();
         },
         abort(): Promise<void> {
             blobs.length = 0;
             pending = [];
             pendingSize = 0;
+            held = null;
             return Promise.resolve();
+        },
+        takeHeldFile(): Blob | null {
+            const file = held;
+            held = null;
+            return file;
         },
     };
 }

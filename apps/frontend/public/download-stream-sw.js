@@ -25,6 +25,25 @@ const STREAM_MARKER = '/_stream/';
 /** id -> { stream, filename, mimeType } awaiting its iframe navigation. */
 const pendingStreams = new Map();
 
+/**
+ * Ids minted inside a click handler carry this prefix (`-` never appears in an
+ * ordinary stream id). Their iframe navigation is started synchronously in the
+ * click so Safari still sees live user activation — which means the request
+ * can reach this worker BEFORE the page has posted the stream it belongs to.
+ * Must match GESTURE_STREAM_PREFIX in src/lib/stream-saver.ts.
+ */
+const GESTURE_PREFIX = 'g-';
+
+/**
+ * How long a gesture request is parked waiting for its stream. Covers the
+ * metadata + signed-URL round trips the page makes before opening the writer.
+ * Must match PREPARED_STREAM_TTL in src/lib/stream-saver.ts.
+ */
+const GESTURE_WAIT_MS = 60_000;
+
+/** id -> callback resolving a parked gesture request with its entry (or null). */
+const streamWaiters = new Map();
+
 self.addEventListener('install', () => {
     // Take over immediately; there is no cached app shell to migrate.
     self.skipWaiting();
@@ -47,6 +66,22 @@ function buildContentDisposition(filename) {
 
 self.addEventListener('message', (event) => {
     const data = event.data;
+    if (data && data.type === 'bolter-stream-hello') {
+        // Capability probe. The page only starts a navigation inside the click
+        // once the active worker answers this: an older worker would send that
+        // `g-` request to the network. Must match SW_PARKING_PROTOCOL in
+        // src/lib/stream-saver.ts.
+        event.ports?.[0]?.postMessage({ type: 'bolter-stream-hello', parking: 1 });
+        return;
+    }
+    if (data && data.type === 'bolter-stream-release' && typeof data.id === 'string') {
+        // The page abandoned a gesture-prepared stream (the download failed
+        // before reaching its save target). Answer the parked request with an
+        // empty 204 so the hidden frame neither downloads nor hangs.
+        pendingStreams.delete(data.id);
+        streamWaiters.get(data.id)?.(null);
+        return;
+    }
     if (!data || data.type !== 'bolter-stream-init') {
         return;
     }
@@ -83,11 +118,18 @@ self.addEventListener('message', (event) => {
         new ByteLengthQueuingStrategy({ highWaterMark: 8 * 1024 * 1024 }),
     );
 
-    pendingStreams.set(id, {
+    const entry = {
         stream,
         filename: typeof data.filename === 'string' ? data.filename : 'download',
         mimeType: typeof data.mimeType === 'string' ? data.mimeType : '',
-    });
+    };
+    const waiter = streamWaiters.get(id);
+    if (waiter) {
+        // The gesture navigation got here first and is parked on this id.
+        waiter(entry);
+    } else {
+        pendingStreams.set(id, entry);
+    }
 
     port.onmessage = (ev) => {
         const msg = ev.data;
@@ -155,24 +197,44 @@ self.addEventListener('fetch', (event) => {
 
     const id = url.pathname.slice(markerIndex + STREAM_MARKER.length);
     const entry = pendingStreams.get(id);
-    if (!entry) {
+    if (entry) {
+        pendingStreams.delete(id);
+        event.respondWith(attachmentResponse(entry));
+        return;
+    }
+    if (!id.startsWith(GESTURE_PREFIX) || streamWaiters.has(id)) {
         // Unknown/replayed id — fall through to the network so a stray request
         // never hangs on a stream that will not be fed.
         return;
     }
-    pendingStreams.delete(id);
 
+    // A gesture-started navigation that beat its stream here. Park it until
+    // the page posts the stream (or releases the id), then answer.
+    event.respondWith(
+        new Promise((resolve) => {
+            const timer = setTimeout(() => settle(null), GESTURE_WAIT_MS);
+            function settle(found) {
+                clearTimeout(timer);
+                streamWaiters.delete(id);
+                resolve(found);
+            }
+            streamWaiters.set(id, settle);
+        }).then((found) =>
+            found ? attachmentResponse(found) : new Response(null, { status: 204 }),
+        ),
+    );
+});
+
+function attachmentResponse(entry) {
     // Deliberately no Content-Length: the plaintext size recorded at upload
     // time can legitimately drift (iOS lazily transcodes HEIC/HEVC), and a
     // mismatched length would make the browser discard a good download.
-    event.respondWith(
-        new Response(entry.stream, {
-            headers: {
-                'Content-Type': entry.mimeType || 'application/octet-stream',
-                'Content-Disposition': buildContentDisposition(entry.filename),
-                'Cache-Control': 'no-store',
-                'X-Content-Type-Options': 'nosniff',
-            },
-        }),
-    );
-});
+    return new Response(entry.stream, {
+        headers: {
+            'Content-Type': entry.mimeType || 'application/octet-stream',
+            'Content-Disposition': buildContentDisposition(entry.filename),
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+        },
+    });
+}
