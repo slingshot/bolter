@@ -3728,6 +3728,59 @@ export function advertisedBodyLength(response: Response): number {
 }
 
 /**
+ * What `downloadFile` hands back.
+ *
+ * Streaming writers have already put the bytes on disk, so `blob` is an empty
+ * placeholder (see `savedToDiskPlaceholder`) and `confirmSaved` is absent: the
+ * download was reported complete before returning.
+ *
+ * The in-memory fallback cannot save on its own — Safari drops an
+ * `<a download>` click made outside a live user activation, and a buffered
+ * download always finishes long after the click that started it. Then `blob`
+ * is the real file and `confirmSaved` is set: the page must save the blob from
+ * a fresh user click, THEN call `confirmSaved()` to report the download. A file
+ * the user never saves therefore never burns one of the link's downloads.
+ */
+export interface DownloadResult {
+    blob: Blob;
+    filename: string;
+    confirmSaved?: () => Promise<void>;
+}
+
+/**
+ * Close the writer, then either report the download complete or — for a
+ * buffered file still awaiting its user-initiated save — defer the report.
+ */
+async function commitSave(
+    writer: DownloadWriter,
+    filename: string,
+    id: string,
+    keychain: Keychain | null,
+    log: (msg: string, data?: Record<string, unknown>) => void,
+): Promise<DownloadResult> {
+    log('Committing save', { strategy: writer.strategy, filename });
+    await writer.close();
+
+    const held = writer.takeHeldFile?.() ?? null;
+    if (held) {
+        log('Buffered file ready; waiting for the user to save it', { size: held.size });
+        return {
+            blob: held,
+            filename,
+            confirmSaved: async () => {
+                await reportDownloadComplete(id, keychain);
+            },
+        };
+    }
+
+    log('Reporting download complete to server...');
+    await reportDownloadComplete(id, keychain);
+    // The bytes are already on disk. The placeholder tells triggerDownload not
+    // to save an empty second copy over the real file.
+    return { blob: savedToDiskPlaceholder(), filename };
+}
+
+/**
  * Download a file
  */
 export type DownloadPhase = 'downloading' | 'decrypting' | 'finalizing';
@@ -3789,7 +3842,7 @@ export async function downloadFile(
     keychain: Keychain | null,
     onProgress?: (loaded: number, total: number) => void,
     onPhase?: (phase: DownloadPhase) => void,
-): Promise<{ blob: Blob; filename: string }> {
+): Promise<DownloadResult> {
     const dlStart = Date.now();
     const dlLog = (msg: string, data?: Record<string, unknown>) =>
         console.log(`[Download] ${msg}`, data ? data : '');
@@ -4120,11 +4173,7 @@ export async function downloadFile(
     // first meant an OOM or a failed save consumed one of the file's limited
     // downloads while delivering nothing.
     onPhase?.('finalizing');
-    dlLog('Committing save', { strategy: writer.strategy, filename: outputFilename });
-    await writer.close();
-
-    dlLog('Reporting download complete to server...');
-    await reportDownloadComplete(id, keychain);
+    const result = await commitSave(writer, outputFilename, id, keychain, dlLog);
 
     const totalElapsed = Date.now() - dlStart;
     dlLog('Download complete', {
@@ -4133,14 +4182,9 @@ export async function downloadFile(
         sizeMB: Math.round((decryptedSize / (1024 * 1024)) * 10) / 10,
         saveStrategy: writer.strategy,
         totalElapsed: `${(totalElapsed / 1000).toFixed(1)}s`,
+        awaitingSave: !!result.confirmSaved,
     });
-    // The bytes are already on disk (or, for the buffered fallback, already
-    // handed to the browser). The placeholder tells triggerDownload not to
-    // save an empty second copy over the real file.
-    return {
-        blob: savedToDiskPlaceholder(),
-        filename: outputFilename,
-    };
+    return result;
 }
 
 /**
@@ -4170,7 +4214,7 @@ async function downloadFileLegacyMultiFile(
     files: FileInfo[],
     onProgress?: (loaded: number, total: number) => void,
     onPhase?: (phase: DownloadPhase) => void,
-): Promise<{ blob: Blob; filename: string }> {
+): Promise<DownloadResult> {
     const dlLog = (msg: string, data?: Record<string, unknown>) =>
         console.log(`[Download] ${msg}`, data ? data : '');
 
@@ -4257,16 +4301,5 @@ async function downloadFileLegacyMultiFile(
 
     // Commit the archive before burning a download credit.
     onPhase?.('finalizing');
-    dlLog('Committing save', { strategy: writer.strategy, filename: zipFilename });
-    await writer.close();
-
-    dlLog('Reporting download complete to server...');
-    await reportDownloadComplete(id, keychain);
-
-    // Already delivered by the writer — the placeholder stops triggerDownload
-    // from saving an empty second copy over it.
-    return {
-        blob: savedToDiskPlaceholder(),
-        filename: zipFilename,
-    };
+    return commitSave(writer, zipFilename, id, keychain, dlLog);
 }
